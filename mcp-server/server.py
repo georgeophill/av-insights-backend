@@ -28,9 +28,10 @@ def get_connection() -> psycopg.Connection:
             "MCP_DATABASE_URL is not set. "
             "Copy mcp-server/.env.example to mcp-server/.env and fill it in."
         )
-    conn = psycopg.connect(url, connect_timeout=5, autocommit=True)
-    # Second safety lock: the database role is already read-only,
-    # and we also ask the connection itself to refuse writes.
+    conn = psycopg.connect(url, connect_timeout=5)
+    # Second safety lock: the database role is already read-only, and every
+    # query we run is also wrapped in a READ ONLY transaction.
+    # (This only takes effect when autocommit is off, which is the default.)
     conn.read_only = True
     return conn
 
@@ -53,6 +54,17 @@ def health_check() -> dict:
             user, read_only, article_count = cur.fetchone()
     except Exception as exc:  # report the problem instead of crashing
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    # Guard: refuse to report healthy if we are not the locked-down role.
+    if user != "mcp_readonly" or read_only != "on":
+        return {
+            "ok": False,
+            "error": (
+                f"Unsafe connection: connected as '{user}' with read_only="
+                f"{read_only}. Expected 'mcp_readonly' in read-only mode. "
+                "Check the username and password in mcp-server/.env."
+            ),
+        }
 
     return {
         "ok": True,

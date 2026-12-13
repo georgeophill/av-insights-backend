@@ -19,9 +19,16 @@ cp .env.example .env             # then edit .env with your real connection stri
 
 ## Run it directly (smoke test)
 
+Use the virtual environment's Python explicitly (some shells alias `python`
+to the system Python, which bypasses the venv):
+
 ```bash
-python server.py
+.venv/bin/python -c "import server; print(server.health_check())"
 ```
 
-It will sit and wait silently. That is normal: it is waiting for Claude Code.
-Press Ctrl+C to stop.
+Expected: `connected_as: mcp_readonly`, `read_only: True`, and an article count.
+If it reports `connected_as: postgres` or an "Unsafe connection" error, the
+username in `.env` is wrong (it must be `mcp_readonly.<project-ref>`).
+
+Running `.venv/bin/python server.py` directly sits and waits silently. That is
+normal: it is waiting for Claude Code. Press Ctrl+C to stop.
