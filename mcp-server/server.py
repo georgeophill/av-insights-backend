@@ -8,7 +8,9 @@ print() here. Anything printed to stdout would corrupt the conversation.
 """
 
 import os
+from datetime import date, timedelta
 from pathlib import Path
+from typing import Optional
 
 import psycopg
 from dotenv import load_dotenv
@@ -71,6 +73,152 @@ def health_check() -> dict:
         "connected_as": user,
         "read_only": read_only == "on",
         "relevant_articles": article_count,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool: search_articles
+# ---------------------------------------------------------------------------
+
+ALLOWED_CATEGORIES = {
+    "safety", "regulation", "hardware", "software", "partnerships",
+    "incidents", "business", "stocks", "markets", "other",
+}
+DEFAULT_LIMIT = 10
+MAX_LIMIT = 50  # protects Claude's context from huge answers
+
+
+def _like(term: str) -> str:
+    """Turn user text into a safe 'contains' pattern for ILIKE.
+    Escapes % and _ so they are treated as plain characters."""
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _parse_date(value: str, name: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f"{name} must be in YYYY-MM-DD format, got '{value}'.")
+
+
+def build_search_query(keyword, company, category, start_date, end_date, limit):
+    """Validate inputs and return (sql, params, filters_used).
+    No database access happens here, so it is easy to test."""
+    where = ["a.ai_status = 'done'", "a.ai_av_relevance"]
+    params: list = []
+
+    # Every word must appear in the title, the summary or the company list.
+    words = (keyword or "").split()
+    for word in words:
+        where.append(
+            "(a.title ilike %s or a.ai_summary::text ilike %s "
+            "or a.ai_companies::text ilike %s)"
+        )
+        params += [_like(word)] * 3
+
+    if company and company.strip():
+        where.append(
+            "exists (select 1 from jsonb_array_elements_text(a.ai_companies) "
+            "as c(name) where c.name ilike %s)"
+        )
+        params.append(_like(company.strip()))
+
+    if category:
+        category = category.strip().lower()
+        if category not in ALLOWED_CATEGORIES:
+            raise ValueError(
+                f"Unknown category '{category}'. "
+                f"Allowed: {', '.join(sorted(ALLOWED_CATEGORIES))}."
+            )
+        where.append("a.ai_category = %s")
+        params.append(category)
+
+    start = _parse_date(start_date, "start_date") if start_date else None
+    end = _parse_date(end_date, "end_date") if end_date else None
+    if start and end and start > end:
+        raise ValueError("start_date must not be after end_date.")
+    if start:
+        where.append("a.published_at >= %s")
+        params.append(start)
+    if end:  # end_date is inclusive, so go up to the start of the next day
+        where.append("a.published_at < %s")
+        params.append(end + timedelta(days=1))
+
+    limit = max(1, min(int(limit), MAX_LIMIT))
+    params.append(limit)
+
+    sql = f"""
+        select a.title, a.url, s.name, a.published_at, a.ai_category,
+               a.ai_sentiment, a.ai_impact, a.ai_companies, a.ai_summary,
+               count(*) over () as total_matches
+        from public.articles a
+        left join public.sources s on s.id = a.source_id
+        where {' and '.join(where)}
+        order by a.published_at desc nulls last
+        limit %s
+    """
+    filters = {
+        "keyword": keyword, "company": company, "category": category,
+        "start_date": start_date, "end_date": end_date, "limit": limit,
+    }
+    return sql, params, filters
+
+
+@mcp.tool()
+def search_articles(
+    keyword: Optional[str] = None,
+    company: Optional[str] = None,
+    category: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    limit: int = DEFAULT_LIMIT,
+) -> dict:
+    """Search relevant AV news articles, newest first.
+
+    keyword: words that must ALL appear in title, summary or company list.
+    company: company name (partial match, case-insensitive), e.g. 'Waymo'.
+    category: one of safety, regulation, hardware, software, partnerships,
+        incidents, business, stocks, markets, other.
+    start_date / end_date: YYYY-MM-DD, both inclusive. Articles with no
+        publish date are excluded when a date filter is used.
+    limit: number of articles to return (default 10, maximum 50).
+    Returns total_matches (all matches) and the articles (up to limit).
+    """
+    try:
+        sql, params, filters = build_search_query(
+            keyword, company, category, start_date, end_date, limit
+        )
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    try:
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    articles = [
+        {
+            "title": r[0],
+            "url": r[1],
+            "source": r[2],
+            "published_at": r[3].isoformat() if r[3] else None,
+            "category": r[4],
+            "sentiment": r[5],
+            "impact": r[6],
+            "companies": r[7] or [],
+            "summary": r[8] or [],
+        }
+        for r in rows
+    ]
+    return {
+        "ok": True,
+        "filters": filters,
+        "total_matches": rows[0][9] if rows else 0,
+        "returned": len(articles),
+        "articles": articles,
     }
 
 
