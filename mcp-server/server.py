@@ -1,7 +1,7 @@
 """AV Insights MCP server (read-only).
 
-Step 2: scaffold plus a single health_check tool.
-Real tools are added in later steps.
+Tools: health_check, search_articles, get_company_momentum,
+get_trending_themes. See README.md for details and limits.
 
 Important: this server talks to Claude Code over stdout, so never use
 print() here. Anything printed to stdout would corrupt the conversation.
