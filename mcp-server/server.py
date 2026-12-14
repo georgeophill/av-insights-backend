@@ -343,5 +343,94 @@ def get_company_momentum(company: str, days: int = DEFAULT_DAYS) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Tool: get_trending_themes
+# ---------------------------------------------------------------------------
+
+DEFAULT_THEME_LIMIT = 10
+MAX_THEME_LIMIT = 30
+
+# Themes are free text written by the AI. We split each article's theme list
+# into single themes, merge spelling differences in capitalisation/spacing,
+# and count each theme once per article. Impact: low=1, medium=2, high=3.
+_THEMES_SQL = """
+    with article_themes as (
+        select distinct a.id,
+               lower(trim(t.theme)) as theme,
+               case a.ai_impact when 'low' then 1 when 'medium' then 2
+                                when 'high' then 3 end as impact
+        from public.articles a
+        cross join lateral jsonb_array_elements_text(
+            case when jsonb_typeof(a.ai_themes) = 'array'
+                 then a.ai_themes else '[]'::jsonb end
+        ) as t(theme)
+        where a.ai_status = 'done' and a.ai_av_relevance
+          and a.published_at >= now() - make_interval(days => %(days)s)
+    )
+    select theme, count(*) as article_count, avg(impact) as avg_impact
+    from article_themes
+    where theme <> ''
+    group by theme
+    order by article_count desc, theme
+    limit %(limit)s
+"""
+
+_WINDOW_COUNT_SQL = """
+    select count(*) from public.articles a
+    where a.ai_status = 'done' and a.ai_av_relevance
+      and a.published_at >= now() - make_interval(days => %(days)s)
+"""
+
+
+def build_theme_params(days, limit):
+    """Clamp inputs to safe ranges and return the named query parameters."""
+    return {
+        "days": max(1, min(int(days), MAX_DAYS)),
+        "limit": max(1, min(int(limit), MAX_THEME_LIMIT)),
+    }
+
+
+@mcp.tool()
+def get_trending_themes(
+    days: int = DEFAULT_DAYS, limit: int = DEFAULT_THEME_LIMIT
+) -> dict:
+    """What topics are dominating AV news? Top themes over the last N days.
+
+    days: window length in days (default 7, maximum 365).
+    limit: number of themes to return (default 10, maximum 30).
+    Themes are merged ignoring capitalisation. For each theme returns the
+    number of articles mentioning it and the average impact (1 low to 3 high).
+    Also returns how many relevant articles were in the window.
+    """
+    try:
+        params = build_theme_params(days, limit)
+    except (ValueError, TypeError) as exc:
+        return {"ok": False, "error": f"days and limit must be whole numbers ({exc})."}
+
+    try:
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(_WINDOW_COUNT_SQL, params)
+            window_articles = cur.fetchone()[0]
+            cur.execute(_THEMES_SQL, params)
+            rows = cur.fetchall()
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    return {
+        "ok": True,
+        "days": params["days"],
+        "limit": params["limit"],
+        "articles_in_window": window_articles,
+        "themes": [
+            {
+                "theme": r[0],
+                "article_count": r[1],
+                "avg_impact": round(float(r[2]), 2) if r[2] is not None else None,
+            }
+            for r in rows
+        ],
+    }
+
+
 if __name__ == "__main__":
     mcp.run()  # talks to Claude Code over stdio
