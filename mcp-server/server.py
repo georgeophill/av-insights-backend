@@ -86,6 +86,7 @@ ALLOWED_CATEGORIES = {
 }
 DEFAULT_LIMIT = 10
 MAX_LIMIT = 50  # protects Claude's context from huge answers
+MAX_KEYWORDS = 8  # stops a pasted paragraph becoming a giant query
 
 
 def _like(term: str) -> str:
@@ -93,6 +94,14 @@ def _like(term: str) -> str:
     Escapes % and _ so they are treated as plain characters."""
     escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"%{escaped}%"
+
+
+def _whole_number(value, name: str) -> int:
+    """Convert to int, or raise a clear message if it is not a whole number."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a whole number, got '{value}'.")
 
 
 def _parse_date(value: str, name: str) -> date:
@@ -110,6 +119,10 @@ def build_search_query(keyword, company, category, start_date, end_date, limit):
 
     # Every word must appear in the title, the summary or the company list.
     words = (keyword or "").split()
+    if len(words) > MAX_KEYWORDS:
+        raise ValueError(
+            f"Too many keywords ({len(words)}). Use at most {MAX_KEYWORDS}."
+        )
     for word in words:
         where.append(
             "(a.title ilike %s or a.ai_summary::text ilike %s "
@@ -145,7 +158,7 @@ def build_search_query(keyword, company, category, start_date, end_date, limit):
         where.append("a.published_at < %s")
         params.append(end + timedelta(days=1))
 
-    limit = max(1, min(int(limit), MAX_LIMIT))
+    limit = max(1, min(_whole_number(limit, "limit"), MAX_LIMIT))
     params.append(limit)
 
     sql = f"""
@@ -213,13 +226,25 @@ def search_articles(
         }
         for r in rows
     ]
-    return {
+    result = {
         "ok": True,
         "filters": filters,
         "total_matches": rows[0][9] if rows else 0,
         "returned": len(articles),
         "articles": articles,
     }
+    # The library silently drops unknown argument names (e.g. 'query'), which
+    # would look like an unfiltered search. Flag that case so it gets noticed.
+    if not any([
+        keyword and keyword.strip(), company and company.strip(),
+        category, start_date, end_date,
+    ]):
+        result["warning"] = (
+            "No filters were applied, so these are simply the newest articles. "
+            "If you meant to search, use the argument names: keyword, company, "
+            "category, start_date, end_date."
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +299,7 @@ def build_momentum_params(company, days):
     """Validate inputs and return the named parameters for both queries."""
     if not company or not company.strip():
         raise ValueError("company is required, e.g. 'Tesla'.")
-    days = max(1, min(int(days), MAX_DAYS))
+    days = max(1, min(_whole_number(days, "days"), MAX_DAYS))
     return {"company": company.strip(), "days": days, "double_days": days * 2}
 
 
@@ -385,8 +410,8 @@ _WINDOW_COUNT_SQL = """
 def build_theme_params(days, limit):
     """Clamp inputs to safe ranges and return the named query parameters."""
     return {
-        "days": max(1, min(int(days), MAX_DAYS)),
-        "limit": max(1, min(int(limit), MAX_THEME_LIMIT)),
+        "days": max(1, min(_whole_number(days, "days"), MAX_DAYS)),
+        "limit": max(1, min(_whole_number(limit, "limit"), MAX_THEME_LIMIT)),
     }
 
 
@@ -404,8 +429,8 @@ def get_trending_themes(
     """
     try:
         params = build_theme_params(days, limit)
-    except (ValueError, TypeError) as exc:
-        return {"ok": False, "error": f"days and limit must be whole numbers ({exc})."}
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
 
     try:
         with get_connection() as conn, conn.cursor() as cur:
