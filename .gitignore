@@ -1,2 +1,7 @@
 node_modules
 .env
+# Python MCP server
+.venv/
+__pycache__/
+*.pyc
+mcp-server/.env
