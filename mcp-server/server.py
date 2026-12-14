@@ -222,5 +222,126 @@ def search_articles(
     }
 
 
+# ---------------------------------------------------------------------------
+# Tool: get_company_momentum
+# ---------------------------------------------------------------------------
+
+DEFAULT_DAYS = 7
+MAX_DAYS = 365
+HEADLINE_COUNT = 5
+
+# "Exact" match: the company must be one of the tags in ai_companies
+# (case-insensitive). 'Tesla' does NOT match 'Tesla Inc'.
+_COMPANY_TAGGED = (
+    "exists (select 1 from jsonb_array_elements_text(a.ai_companies) "
+    "as c(name) where lower(c.name) = lower(%(company)s))"
+)
+
+# Counts and averages are calculated inside the database.
+# Sentiment: positive=+1, neutral=0, negative=-1. Impact: low=1, medium=2, high=3.
+_MOMENTUM_SQL = f"""
+    with scored as (
+        select a.published_at >= now() - make_interval(days => %(days)s) as is_recent,
+               case a.ai_sentiment when 'positive' then 1 when 'neutral' then 0
+                                   when 'negative' then -1 end as sentiment,
+               case a.ai_impact when 'low' then 1 when 'medium' then 2
+                                when 'high' then 3 end as impact
+        from public.articles a
+        where a.ai_status = 'done' and a.ai_av_relevance
+          and a.published_at >= now() - make_interval(days => %(double_days)s)
+          and {_COMPANY_TAGGED}
+    )
+    select count(*) filter (where is_recent),
+           count(*) filter (where not is_recent),
+           avg(sentiment) filter (where is_recent),
+           avg(impact) filter (where is_recent)
+    from scored
+"""
+
+_HEADLINES_SQL = f"""
+    select a.title, a.url, s.name, a.published_at, a.ai_sentiment, a.ai_impact
+    from public.articles a
+    left join public.sources s on s.id = a.source_id
+    where a.ai_status = 'done' and a.ai_av_relevance
+      and a.published_at >= now() - make_interval(days => %(days)s)
+      and {_COMPANY_TAGGED}
+    order by a.published_at desc
+    limit {HEADLINE_COUNT}
+"""
+
+
+def build_momentum_params(company, days):
+    """Validate inputs and return the named parameters for both queries."""
+    if not company or not company.strip():
+        raise ValueError("company is required, e.g. 'Tesla'.")
+    days = max(1, min(int(days), MAX_DAYS))
+    return {"company": company.strip(), "days": days, "double_days": days * 2}
+
+
+@mcp.tool()
+def get_company_momentum(company: str, days: int = DEFAULT_DAYS) -> dict:
+    """How much news coverage is a company getting, and is it rising or falling?
+
+    company: exact company tag, case-insensitive (e.g. 'Tesla', 'Waymo').
+    days: window length in days (default 7, maximum 365). The previous window
+        is the same length, immediately before it.
+    Returns article counts for the recent and previous windows, the change,
+    average sentiment (-1 negative to +1 positive), average impact (1 low to
+    3 high) for the recent window, and the 5 newest headlines.
+    """
+    try:
+        params = build_momentum_params(company, days)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    try:
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(_MOMENTUM_SQL, params)
+            recent, previous, avg_sent, avg_impact = cur.fetchone()
+            cur.execute(_HEADLINES_SQL, params)
+            headline_rows = cur.fetchall()
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    window = params["days"]
+    if recent == 0 and previous == 0:
+        return {
+            "ok": True,
+            "company": params["company"],
+            "days": window,
+            "found": False,
+            "message": (
+                f"No relevant articles tag '{params['company']}' in the last "
+                f"{window} days or the {window} days before that."
+            ),
+        }
+
+    change = recent - previous
+    return {
+        "ok": True,
+        "company": params["company"],
+        "days": window,
+        "found": True,
+        "recent_count": recent,
+        "previous_count": previous,
+        "change": change,
+        "percent_change": round(change / previous * 100, 1) if previous else None,
+        "trend": "up" if change > 0 else "down" if change < 0 else "stable",
+        "avg_sentiment": round(float(avg_sent), 2) if avg_sent is not None else None,
+        "avg_impact": round(float(avg_impact), 2) if avg_impact is not None else None,
+        "recent_headlines": [
+            {
+                "title": r[0],
+                "url": r[1],
+                "source": r[2],
+                "published_at": r[3].isoformat() if r[3] else None,
+                "sentiment": r[4],
+                "impact": r[5],
+            }
+            for r in headline_rows
+        ],
+    }
+
+
 if __name__ == "__main__":
     mcp.run()  # talks to Claude Code over stdio
