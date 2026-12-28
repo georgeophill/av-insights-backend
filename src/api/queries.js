@@ -172,11 +172,11 @@ export async function getDashboardStats(options = {}) {
   const cutoffDate = new Date();
   cutoffDate.setDate(cutoffDate.getDate() - days);
 
-  // Total articles processed
+  // Total articles processed (kept and filtered out)
   const { count: totalProcessed, error: e1 } = await supabase
     .from("articles")
     .select("*", { count: "exact", head: true })
-    .eq("ai_status", "done");
+    .in("ai_status", ["done", "skipped"]);
 
   // AV-relevant articles
   const { count: avRelevant, error: e2 } = await supabase
