@@ -64,6 +64,31 @@ export async function getRecentArticles(options = {}) {
 }
 
 /**
+ * Merge company names that differ only by capitalisation (e.g. "Xpeng" / "XPeng"),
+ * using the most frequent spelling, and count each company once per article.
+ */
+function normalizeCompanyNames(articles) {
+  const spellings = {};
+  articles.forEach((article) => {
+    (article.ai_companies || []).forEach((name) => {
+      const key = name.trim().toLowerCase();
+      spellings[key] ??= {};
+      spellings[key][name.trim()] = (spellings[key][name.trim()] || 0) + 1;
+    });
+  });
+
+  const preferred = (key) =>
+    Object.entries(spellings[key]).sort((a, b) => b[1] - a[1])[0][0];
+
+  return articles.map((article) => ({
+    ...article,
+    ai_companies: [
+      ...new Set((article.ai_companies || []).map((n) => preferred(n.trim().toLowerCase()))),
+    ],
+  }));
+}
+
+/**
  * Get top companies by mention count
  */
 export async function getTopCompanies(options = {}) {
@@ -86,7 +111,7 @@ export async function getTopCompanies(options = {}) {
 
   // Flatten and count companies
   const companyCounts = {};
-  data.forEach((article) => {
+  normalizeCompanyNames(data).forEach((article) => {
     if (Array.isArray(article.ai_companies)) {
       article.ai_companies.forEach((company) => {
         companyCounts[company] = (companyCounts[company] || 0) + 1;
@@ -423,7 +448,7 @@ export async function getCompanyMomentum(options = {}) {
   const recentCounts = {};
   const previousCounts = {};
 
-  data.forEach((article) => {
+  normalizeCompanyNames(data).forEach((article) => {
     const isRecent = new Date(article.published_at) >= recentCutoff;
     const counts = isRecent ? recentCounts : previousCounts;
 
@@ -479,7 +504,7 @@ export async function getCompanyCoMentions(options = {}) {
 
   const pairs = {};
 
-  data.forEach((article) => {
+  normalizeCompanyNames(data).forEach((article) => {
     const companies = article.ai_companies || [];
     if (companies.length < 2) return;
 
